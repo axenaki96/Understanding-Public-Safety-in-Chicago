@@ -9,3 +9,5 @@ data/raw/*
 .DS_Store
 book/_book/
 book/.quarto/
+quarto-linux-amd64.deb
+Abi/data/raw/
