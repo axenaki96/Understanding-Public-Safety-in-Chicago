@@ -1,0 +1,85 @@
+---
+title: "INFO 523 - Final Project"
+group: "Group 5"
+author:
+  - "Abigail Ayipeh"
+  - "Anastasia Xenaki"
+  - "Damon Kelson"
+date: today
+format:
+  pdf:
+    toc: false
+editor: visual
+---
+
+# Dataset Introduction
+
+```{=html}
+<!--
+"Introduction (1-2 paragraphs): Brief introduction to the dataset. Write it imagining that your project is a standalone document and the grader has no prior knowledge of the dataset."
+-->
+```
+
+## Question 1
+
+### Introduction
+
+```{=html}
+<!--
+"Introduction (1-2 paragraphs): Introduction to the question and what parts of the dataset are necessary to answer the question. Also discuss why you’re interested in this question."
+-->
+```
+
+### Approach and Methodology
+
+```{=html}
+<!--
+"Approach/Methodology (1-2 paragraphs): Describe what types of methods you used to address your question. For each method, provide a clear explanation as to why this method (e.g. imputation, transformation, correlation analysis, etc.) is best for providing the information you are asking about"
+-->
+```
+
+### Analysis
+
+```{=html}
+<!--
+"Data Analysis and results (2 page max): In this section, write the results obtained – show plots, figures and tables wherever necessary"
+-->
+```
+
+### Discussion
+
+```{=html}
+<!--
+"Discussion (1-3 paragraphs): In this section, interpret the results. Identify any trends revealed (or not revealed) by the data analysis from previous step. Speculate about why the data looks the way it does."
+-->
+```
+
+## Question 2
+
+### Introduction
+
+### Approach and Methodology
+
+### Analysis
+
+### Discussion
+
+## Question 3
+
+### Introduction
+
+### Approach and Methodology
+
+### Analysis
+
+### Discussion
+
+```{=html}
+<!--
+Sections below aren't mentioned in the final project guidelines, but may be worth considering eventually
+-->
+```
+
+# Conclusion
+
+# References
