@@ -98,11 +98,6 @@ crimes <- crimes |>
                                           location_description == "",
                                         "UNKNOWN", location_description))
 
-#Merge a crime type that was renamed over the years ----
-crimes <- crimes |>
-  mutate(primary_type = if_else(primary_type == "CRIM SEXUAL ASSAULT",
-                                "CRIMINAL SEXUAL ASSAULT", primary_type))
-
 #Coordinates outside Chicago are errors: set them to missing ----
 crimes <- crimes |>
   mutate(
