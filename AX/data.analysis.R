@@ -2,7 +2,7 @@
 ## association rules + gini + knn
 
 if (!require("pacman")) install.packages("pacman")
-pacman::p_load(tidyverse, janitor, class, pROC, arules)
+pacman::p_load(tidyverse, janitor, class, pROC, arules, lubridate)
 
 #### data ####
 # pulling from the city api one year at a time, saved so it only downloads once
@@ -28,14 +28,83 @@ get_year <- function(y){
 
 crimes_raw <- map(2015:2025, get_year) |> list_rbind()
 
+####EDA#############
+#Starting some initial checks
+nrow(crimes_raw)
+count(crimes_raw, substr(date,1,4))
+list.files("data/raw", pattern = "crimes_dist_")   
+
+crimes <- crimes |>
+  mutate(date_time = ymd_hms(date))
+
+head(crimes$date)       
+head(crimes$date_time)   
+sum(is.na(crimes$date_time))   
+
+crimes <- crimes |>
+  mutate(year = year(date_time),
+         hour = hour(date_time),
+         minute = minute(date_time))
+
+count(crimes, year)
+count(crimes, hour())
+
+crimes <- crimes |>
+  mutate(arrest  = arrest == "true",
+         domestic  = domestic == "true",
+         community_area = as.integer(community_area))
+
+glimpse(crimes)
+
+
+#### clean up ####
+sum(duplicated(crimes))
+crimes <- distinct(crimes)
+
+colSums(is.na(crimes))
+crimes <- crimes |> filter(!is.na(date_time), !is.na(primary_type))
+nrow(crimes)
+
+#Most common crime types
+top6 <- crimes |> count(primary_type, sort = TRUE) |> slice_head(n = 6) |> pull(primary_type)
+
+crimes |> filter(primary_type %in% top6) |> count(year, primary_type) |>
+  ggplot(aes(year, n, color = primary_type)) + geom_line() +
+  scale_x_continuous(breaks = 2015:2025) +
+  labs(title = "Top 6 crime types per year", x = NULL, y = "crimes", color = NULL)
+
+#Is interesting that we start seeing that all top6 common types of crime
+# follows a similar trend so this may be the first indication that the 
+# year-to-year changes are driven by social factors rather than the 
+#individual crime itself.
+
+
+#Most cinnib tyoes of location
+crimes |> count(location_description, sort = TRUE) |> slice_head(n = 15) |>
+  ggplot(aes(n, reorder(location_description, n))) + geom_col(fill = "steelblue") +
+  labs(title = "Top 15 location types", x = "crimes", y = NULL)
+
+#Most common types per hour
+crimes |> count(hour) |>
+  ggplot(aes(hour, n)) + geom_col(fill = "steelblue") +
+  labs(title = "Crimes by hour of day", x = "hour", y = "crimes")
+
+#Interesting that time 00:00 has a spike. First inidication about
+# how we can handle those values. We take a deeper look
+
+mean(crimes$hour == 0 & crimes$minute == 0)    # share stamped at exactly 00:00
+crimes |> filter(hour == 0, minute == 0) |> count(primary_type, sort = TRUE) |> head(5)
+
+# We see that najority of those stamps where put at deceptive pratices, theft, critical damage, 
+# battery and other types of offense, which gives us an initial indication that this timestamps
+# is put when the time of the crime is probably unknown. So we have decided as a team 
+# to handle this as a "midnight-exact" bucket. 
+
 #### clean up ####
 # same label merges/time buckets as the rest of the group
-crimes <- crimes_raw |>
-  clean_names() |>
-  mutate(date_time = ymd_hms(date),
-         hour = hour(date_time), minute = minute(date_time),
-         arrest = arrest == "true", domestic = domestic == "true",
-         latitude = as.numeric(latitude), longitude = as.numeric(longitude)) |>
+#### clean up ####
+# date_time, hour, minute, arrest, domestic, lat/lon already fixed in steps 5-8
+crimes <- crimes |>
   mutate(primary_type = if_else(primary_type == "CRIM SEXUAL ASSAULT", "CRIMINAL SEXUAL ASSAULT", primary_type)) |>
   mutate(location_description = case_when(
     is.na(location_description) ~ "UNKNOWN",
