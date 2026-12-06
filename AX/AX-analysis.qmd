@@ -1,5 +1,5 @@
 ---
-title: "Q1_INFO523_FP"
+title: AX-analysis"
 author: "AX"
 format: typst
 editor: visual
