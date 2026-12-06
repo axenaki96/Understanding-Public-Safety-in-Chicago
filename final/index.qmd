@@ -4,5 +4,5 @@ This report studies crime in Chicago (2015-2025) using the City of Chicago crime
 Each chapter answers one question:
 
 1. Where homicide happens and what context goes with it - AX
-2. ... - Abi
+2. How has crime changed over time  - Abi
 3. What predicts an arrest - Damon Kelson
