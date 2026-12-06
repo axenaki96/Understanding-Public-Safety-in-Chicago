@@ -151,7 +151,7 @@ Crime is often assumed to follow a predictable seasonal rhythm and to have shift
 
 ## Approach/Methodology
 
-The data was aggregated by year, season, and month to support three different methods, each chosen for a different part of the question. STL decomposition formally separates the monthly series into trend and seasonal components, which is better suited to confirming a seasonal pattern than eyeballing a scatterplot, since it isolates the repeating yearly cycle from the longer-run trend. A Holt forecast trained only on pre-COVID years (2015-2019) projects what crime would have looked like had that trend continued, giving a statistical benchmark — with a 95% interval — against which the actual pandemic-era drop can be judged, rather than just eyeballing a difference. A percent-change calculation then measures each year against the fixed 2015-2019 average, giving the simplest, most interpretable read on how far any given year sits from the pre-pandemic baseline.
+The data was aggregated by year, season, and month to support three different methods, each chosen for a different part of the question. STL decomposition formally separates the monthly series into trend and seasonal components, which is better suited to confirming a seasonal pattern than eyeballing a scatterplot, since it isolates the repeating yearly cycle from the longer-run trend. A Holt forecast trained only on pre-COVID years (2015-2019) projects what crime would have looked like had that trend continued, giving a statistical benchmark (with a 95% interval) against which the actual pandemic-era drop can be judged, rather than just eyeballing a difference. A percent-change calculation then measures each year against the fixed 2015-2019 average, giving the simplest, most interpretable read on how far any given year sits from the pre-pandemic baseline.
 
 ```{r}
 #| label: q1-prep
@@ -290,7 +290,7 @@ deviation_plot
 
 ## Discussion
 
-All three methods point to the same story: COVID caused a sharp drop in crime that lasted through 2021 and took until around 2022-2023 to recover, and crime still hasn't fully returned to where it was before the pandemic. The fact that STL, the Holt forecast, and the percent-change numbers all land on the same timeline makes the finding more convincing, though the Holt model's small training window means its later estimates are less precise. One plausible reason the recovery has been partial rather than complete is that some of the pandemic-era disruption — reduced foot traffic downtown, shifts in commuting and retail patterns — may not have fully reversed even as the acute public health emergency ended.
+All three methods point to the same story: COVID caused a sharp drop in crime that lasted through 2021 and took until around 2022-2023 to recover, and crime still hasn't fully returned to where it was before the pandemic. The fact that STL, the Holt forecast, and the percent-change numbers all land on the same timeline makes the finding more convincing, though the Holt model's small training window means its later estimates are less precise. One plausible reason the recovery has been partial rather than complete is that some of the pandemic-era disruption, such as reduced foot traffic downtown and shifts in commuting and retail patterns, may not have fully reversed even as the acute public health emergency ended.
 
 # Q2: Where does homicide happen in Chicago and what context goes with it?
 
