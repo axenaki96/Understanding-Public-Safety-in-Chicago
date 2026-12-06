@@ -1,0 +1,778 @@
+---
+title: "Comparing Crime Statistics and Public Perceptions of Safety in Chicago"
+subtitle: "INFO 523: Final Project"
+author:
+  - name: "Abigail Ayipeh"
+  - name: "Anastasia Xenaki"
+  - name: "Damon Kelson"
+date: today
+date-format: long
+format:
+  typst:
+    toc: true
+    papersize: us-letter
+    fontsize: 11pt
+    margin:
+      x: 1in
+      y: 1in
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+# Introduction
+
+- **Q1:** Seasonal/annual crime patterns \| Crime change since COVID (Abigail)
+- **Q2:** Where does homicide happen in Chicago and what context goes with it? (Anastasia)
+- **Q3:** How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone? (Damon)
+
+# Data
+
+## Source
+
+We use the City of Chicago *Crimes 2001 to Present* dataset (Chicago Police Department, City of Chicago Data Portal, dataset `ijzp-q8t2`), restricted to incidents from 2015 to 2025. Each row is one reported incident.
+
+```{r}
+#| label: setup
+if (!require("pacman")) install.packages("pacman")
+pacman::p_load(tidyverse, plotly, forecast, lubridate, janitor, class, pROC, ranger, naivebayes)
+
+# shared raw data (2015-2025), same for every question
+crimes_raw <- map(list.files("dataraw", full.names = TRUE), readRDS) |> list_rbind()
+```
+
+The data contain `r format(nrow(crimes_raw), big.mark = ",")` incidents.
+
+## Initial look at the data
+
+```{r}
+#| label: initial-look
+glimpse(crimes_raw)
+
+# missing values per column
+na_summary <- crimes_raw |>
+  summarise(across(everything(), ~ sum(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") |>
+  arrange(desc(n_missing))
+na_summary
+
+# blank text per column
+blank_summary <- crimes_raw |>
+  summarise(across(where(is.character), ~ sum(. == "", na.rm = TRUE))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "n_blank") |>
+  arrange(desc(n_blank))
+blank_summary
+
+# rows that are exact copies of another row
+# (the data has no incident id, so these may also be different incidents that look the same;
+#  we report them but do not remove them)
+sum(duplicated(crimes_raw))
+
+# how many different crime types, descriptions and locations
+crimes_raw |>
+  summarise(across(c(primary_type, description, location_description), n_distinct))
+```
+
+## Shared clean-up
+
+All three questions use the same basic clean-up. It is done once here and saved as `crimes`; each question then starts from `crimes` and adds what it needs.
+
+**Column types.** The shared data is read as text, so dates become real date-times and arrest/domestic become TRUE/FALSE.
+
+```{r}
+#| label: clean-types
+crimes <- crimes_raw |>
+  clean_names() |>
+  mutate(date_time      = ymd_hms(date),
+         year           = year(date_time),
+         hour           = hour(date_time),
+         minute         = minute(date_time),
+         arrest         = arrest == "true",
+         domestic       = domestic == "true",
+         community_area = as.integer(community_area)) |>
+  filter(!is.na(date_time), !is.na(primary_type))
+
+nrow(crimes)
+```
+
+**Merging labels.** Some labels seem to have changed over the years. IUCR codes match for both "CRIM SEXUAL ASSAULT" and "CRIMINAL SEXUAL ASSAULT", so they are merged. Location variations are merged too, and a missing location becomes "UNKNOWN", since in our analysis, missingness carries information.
+
+```{r}
+#| label: clean-labels
+crimes <- crimes |>
+  mutate(primary_type = if_else(primary_type == "CRIM SEXUAL ASSAULT",
+                                "CRIMINAL SEXUAL ASSAULT", primary_type)) |>
+  mutate(location_description = case_when(
+    is.na(location_description)                              ~ "UNKNOWN",
+    location_description == "PARKING LOT/GARAGE(NON.RESID.)" ~ "PARKING LOT / GARAGE (NON RESIDENTIAL)",
+    location_description == "RESIDENCE PORCH/HALLWAY"        ~ "RESIDENCE - PORCH / HALLWAY",
+    location_description == "OTHER (SPECIFY)"                ~ "OTHER",
+    location_description == "RESIDENTIAL YARD (FRONT/BACK)"  ~ "RESIDENCE - YARD (FRONT / BACK)",
+    location_description == "RESIDENCE-GARAGE"               ~ "RESIDENCE - GARAGE",
+    location_description == "SCHOOL, PUBLIC, BUILDING"       ~ "SCHOOL - PUBLIC BUILDING",
+    location_description == "SCHOOL, PUBLIC, GROUNDS"        ~ "SCHOOL - PUBLIC GROUNDS",
+    location_description == "HOSPITAL BUILDING/GROUNDS"      ~ "HOSPITAL BUILDING / GROUNDS",
+    location_description == "HOTEL/MOTEL"                    ~ "HOTEL / MOTEL",
+    TRUE                                                     ~ location_description
+  ))
+```
+
+**Time of day.** A disproportionate number of records are stamped at exactly midnight, to the minute, likely because the real time is unknown or because of associations to the crimes types themselves (see Q2). These get their own bucket as "midnight-exact".
+
+```{r}
+#| label: clean-time
+crimes <- crimes |>
+  mutate(time_bucket = case_when(
+    hour == 0 & minute == 0 ~ "midnight-exact",
+    hour <= 5               ~ "night",
+    hour <= 11              ~ "morning",
+    hour <= 17              ~ "afternoon",
+    TRUE                    ~ "evening"
+  ))
+
+count(crimes, time_bucket)
+```
+
+**Districts.** District "16" is assumed to be a mislabeled "016".
+
+```{r}
+#| label: clean-district
+crimes <- crimes |>
+  mutate(district = if_else(district == "16", "016", district))
+```
+
+# Q1: Seasonal/annual crime patterns \| Crime change since COVID
+
+## Approach
+
+\[Methods/Introduction for Q1\]
+
+```{r}
+#| label: q1-prep
+crimes_q1 <- crimes |>
+  mutate(
+    date = as_date(date_time),
+    month = floor_date(date, "month"),
+    month_num = month(date),
+    season = case_when(
+      month_num %in% c(12, 1, 2) ~ "Winter",
+      month_num %in% c(3, 4, 5)  ~ "Spring",
+      month_num %in% c(6, 7, 8)  ~ "Summer",
+      month_num %in% c(9, 10, 11) ~ "Fall"
+    ),
+    covid_period = case_when(
+      year < 2020 ~ "Pre-COVID",
+      year %in% c(2020, 2021) ~ "COVID",
+      year > 2021 ~ "Post-COVID"
+    ),
+    covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
+  )
+```
+
+```{r}
+#| label: q1-crime-category
+category_order <- c(
+  "Property Crime", "Violent Crime", "Fraud / Deception", "Drug & Weapons",
+  "Other", "Sexual Offenses", "Crimes Against Vulnerable Persons", "Public Order"
+)
+
+category_colors <- setNames(
+  c("#257de0", "#f47230", "#00b894", "#f2a600",
+    "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"),
+  category_order
+)
+
+crimes_q1 <- crimes_q1 |>
+  mutate(
+    crime_category = case_when(
+      primary_type %in% c("THEFT", "BURGLARY", "MOTOR VEHICLE THEFT",
+                           "CRIMINAL DAMAGE", "ARSON", "CRIMINAL TRESPASS") ~ "Property Crime",
+      primary_type %in% c("ASSAULT", "BATTERY", "ROBBERY", "HOMICIDE",
+                           "INTIMIDATION") ~ "Violent Crime",
+      primary_type %in% c("DECEPTIVE PRACTICE", "FORGERY") ~ "Fraud / Deception",
+      primary_type %in% c("NARCOTICS", "OTHER NARCOTIC VIOLATION",
+                           "WEAPONS VIOLATION") ~ "Drug & Weapons",
+      primary_type %in% c("CRIMINAL SEXUAL ASSAULT", "SEX OFFENSE",
+                           "PROSTITUTION", "HUMAN TRAFFICKING") ~ "Sexual Offenses",
+      primary_type %in% c("OFFENSE INVOLVING CHILDREN", "KIDNAPPING",
+                           "STALKING") ~ "Crimes Against Vulnerable Persons",
+      primary_type %in% c("PUBLIC PEACE VIOLATION", "LIQUOR LAW VIOLATION",
+                           "GAMBLING", "OBSCENITY", "PUBLIC INDECENCY") ~ "Public Order",
+      TRUE ~ "Other"
+    ),
+    crime_category = factor(crime_category, levels = category_order)
+  )
+```
+
+```{r}
+#| label: q1a-season-scatter
+p1 <- crimes_q1 |>
+  count(year, season) |>
+  ggplot(aes(year, n, color = season)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Crime counts by year and season",
+       x = "Year", y = "Crime Count", color = "Season")
+p1
+```
+
+```{r}
+#| label: q1a-annual-total
+annual_total <- crimes_q1 |> count(year)
+
+p2 <- ggplot(annual_total, aes(year, n)) +
+  geom_line(linewidth = 0.9, color = "#257de0") +
+  geom_point(size = 2.5, color = "#257de0") +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Total crime by year, 2015-2025",
+       x = "Year", y = "Crime Count")
+p2
+```
+
+```{r}
+#| label: q1b-category-mix
+category_mix <- crimes_q1 |>
+  count(covid_period, crime_category) |>
+  group_by(covid_period) |>
+  mutate(
+    n_years = case_when(
+      covid_period == "Pre-COVID"  ~ 5,
+      covid_period == "COVID"      ~ 2,
+      covid_period == "Post-COVID" ~ 4
+    ),
+    n_per_year = n / n_years
+  ) |>
+  ungroup()
+
+p5 <- ggplot(category_mix, aes(covid_period, n_per_year, fill = crime_category)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = category_colors) +
+  labs(title = "Average annual crime by category, across COVID periods",
+       x = "Period", y = "Average Crime Count per Year", fill = "Category")
+p5
+```
+
+```{r}
+#| label: q1-stl-decomposition
+monthly_total <- crimes_q1 |> count(month) |> arrange(month)
+
+ts_monthly <- ts(monthly_total$n,
+                  start = c(year(min(monthly_total$month)), month(min(monthly_total$month))),
+                  frequency = 12)
+
+stl_fit <- stl(ts_monthly, s.window = "periodic")
+plot(stl_fit, main = "STL Decomposition of Monthly Crime Counts (2015-2025)")
+```
+
+```{r}
+#| label: q1-holt-forecast-annual
+pre_covid_annual_ts <- annual_total |> filter(year <= 2019)
+
+ts_annual_pre <- ts(pre_covid_annual_ts$n, start = min(pre_covid_annual_ts$year), frequency = 1)
+
+n_forecast_annual <- nrow(annual_total) - nrow(pre_covid_annual_ts)
+holt_fit_annual    <- holt(ts_annual_pre, h = n_forecast_annual)
+
+forecast_annual_df <- tibble(
+  year     = annual_total$year[(nrow(pre_covid_annual_ts) + 1):nrow(annual_total)],
+  forecast = as.numeric(holt_fit_annual$mean),
+  lo95     = as.numeric(holt_fit_annual$lower[, "95%"]),
+  hi95     = as.numeric(holt_fit_annual$upper[, "95%"])
+)
+
+p6 <- ggplot() +
+  geom_line(data = annual_total, aes(year, n), color = "black", linewidth = 0.8) +
+  geom_point(data = annual_total, aes(year, n), color = "black", size = 2) +
+  geom_ribbon(data = forecast_annual_df, aes(year, ymin = lo95, ymax = hi95), fill = "steelblue", alpha = 0.2) +
+  geom_line(data = forecast_annual_df, aes(year, forecast), color = "steelblue", linewidth = 1, linetype = "dashed") +
+  geom_point(data = forecast_annual_df, aes(year, forecast), color = "steelblue", size = 2) +
+  geom_vline(xintercept = 2019.5, linetype = "dotted") +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Actual crime vs. Holt forecast from pre-COVID trend (annual)",
+       subtitle = "Dashed line = forecast if pre-2020 trend had continued; shaded band = 95% interval",
+       x = "Year", y = "Annual Crime Count")
+p6
+```
+
+```{r}
+#| label: q1-annual-deviation
+pre_covid_avg <- annual_total |> filter(year <= 2019) |> pull(n) |> mean()
+
+annual_deviation_full <- annual_total |>
+  mutate(
+    avg_deviation_pct = round(100 * (n - pre_covid_avg) / pre_covid_avg, 1),
+    covid_period = case_when(
+      year <= 2019 ~ "Pre-COVID",
+      year %in% c(2020, 2021) ~ "COVID",
+      TRUE ~ "Post-COVID"
+    ),
+    covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
+  )
+
+p8 <- ggplot(annual_deviation_full, aes(year, avg_deviation_pct, fill = covid_period)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_text(aes(label = paste0(avg_deviation_pct, "%")),
+            vjust = ifelse(annual_deviation_full$avg_deviation_pct >= 0, -0.5, 1.3), size = 3) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  labs(title = "Annual crime change relative to the pre-COVID average",
+       subtitle = "Baseline = average annual crime count, 2015-2019",
+       x = "Year", y = "% change from pre-COVID average", fill = "Period")
+p8
+```
+
+## Results
+
+\[Key tables / figures for Q1, with one or two sentences explaining each\]
+
+## Discussion
+
+\[What the Q1 results mean, and their limits\]
+
+# Q2: Where does homicide happen in Chicago and what context goes with it?
+
+## Approach
+
+\[Methods/Introduction for Q2\]
+
+Most common crime types per year
+
+```{r}
+#| label: q2-top6
+top6 <- crimes |> count(primary_type, sort = TRUE) |> slice_head(n = 6) |> pull(primary_type)
+
+crimes |> filter(primary_type %in% top6) |> count(year, primary_type) |>
+  ggplot(aes(year, n, color = primary_type)) + geom_line() +
+  scale_x_continuous(breaks = 2015:2025) +
+  labs(title = "Top 6 crime types per year", x = NULL, y = "crimes", color = NULL)
+```
+
+Is interesting that we start seeing that all top6 common types of crime follows a similar trend so this may be the first indication that the year-to-year changes are driven by social factors rather than the individual crime itself.
+
+Most common types of location
+
+```{r}
+#| label: q2-locations
+crimes |> count(location_description, sort = TRUE) |> slice_head(n = 15) |>
+  ggplot(aes(n, reorder(location_description, n))) + geom_col(fill = "steelblue") +
+  labs(title = "Top 15 location types", x = "crimes", y = NULL)
+```
+
+Crimes per hour
+
+```{r}
+#| label: q2-hours
+crimes |> count(hour) |>
+  ggplot(aes(hour, n)) + geom_col(fill = "steelblue") +
+  labs(title = "Crimes by hour of day", x = "hour", y = "crimes")
+```
+
+Interesting that time 00:00 has a spike. First inidication about how we can handle those values. We take a deeper look
+
+```{r}
+#| label: q2-midnight
+mean(crimes$hour == 0 & crimes$minute == 0)    # share stamped at exactly 00:00
+crimes |> filter(hour == 0, minute == 0) |> count(primary_type, sort = TRUE) |> head(5)
+```
+
+We see that majority of those stamps where put at deceptive practices, theft, critical damage, battery and other types of offense, which gives us an initial indication that this time-stamps is put when the time of the crime is probably unknown. So we have decided as a team to handle this as a "midnight-exact" bucket.
+
+## Modeling data prep
+
+Homicide target, reducing locations, filtering rows, factoring
+
+```{r}
+#| label: q2-prep
+# homicide vs any other crime
+crimes_q2 <- crimes |>
+  mutate(homicide = factor(if_else(primary_type == "HOMICIDE", "homicide", "other"),
+                           levels = c("other", "homicide")))
+
+# Reducing the size of locations for analysis
+df_q2 <- crimes_q2 |>
+  mutate(location = fct_lump_n(location_description, n = 25,
+                               other_level = "ALL OTHER LOCATIONS"))
+
+count(df_q2, location, sort = TRUE)
+
+# clean up the rows we dont need for analysis
+df_q2 <- df_q2 |>
+  filter(!location %in% c("ALL OTHER LOCATIONS", "OTHER"),
+         !is.na(district),
+         !district %in% c("031", "061"))
+
+nrow(df_q2)
+
+# modify vectors into categorical variables in order to assist
+# stat and plotting functions that handle categories
+df_q2 <- df_q2 |>
+  mutate(location = droplevels(location),
+         domestic = factor(domestic, levels = c(FALSE, TRUE),
+                              labels = c("not_domestic", "domestic")),
+         time_bucket = factor(time_bucket, levels = c("midnight-exact", "night", "morning",
+                                                      "afternoon", "evening")),
+         district = factor(district))
+
+# filter out columns we dont need
+df_q2 <- df_q2 |>
+  select(homicide, location, domestic, time_bucket, district)
+
+mean(df_q2$homicide == "homicide")   # share of homicides (very small)
+```
+
+## Where do homicides happen?
+
+Not adjusted to population size
+
+```{r}
+#| label: q2-where
+where <- function(var){
+  df_q2 |> group_by(.data[[var]]) |>
+    summarise(pct_homicides = 100 * sum(homicide == "homicide") / sum(df_q2$homicide == "homicide"),
+              pct_all = 100 * n() / nrow(df_q2)) |>
+    arrange(desc(pct_homicides))
+}
+
+where("location") |> head(10)
+where("district") |> head(10)
+
+where("location") |> slice_head(n = 10) |>
+  ggplot(aes(y = reorder(location, pct_homicides))) +
+  geom_point(aes(x = pct_all), color = "grey50", size = 3) +
+  geom_point(aes(x = pct_homicides), color = "firebrick", size = 3) +
+  labs(title = "Homicides (red) vs all crimes (grey) by location", x = "%", y = NULL)
+```
+
+## Split and model prep
+
+Random 80/20 split, fixed seed, balanced train
+
+```{r}
+#| label: q2-split
+set.seed(9)
+df_q2 <- df_q2 |> mutate(row = row_number())
+train_q2 <- df_q2 |> slice_sample(prop = 0.8)
+test_q2  <- df_q2 |> anti_join(train_q2, by = "row")
+
+# balance train 1:1, test = all homicides + 10x others (knn too slow on the full test set)
+n_hom <- sum(train_q2$homicide == "homicide")
+train_bal_q2 <- bind_rows(filter(train_q2, homicide == "homicide"),
+                          slice_sample(filter(train_q2, homicide == "other"), n = n_hom))
+test_s_q2 <- bind_rows(filter(test_q2, homicide == "homicide"),
+                       slice_sample(filter(test_q2, homicide == "other"), n = 10 * sum(test_q2$homicide == "homicide")))
+
+get_auc <- function(p) as.numeric(auc(roc(test_s_q2$homicide, p, levels = c("other", "homicide"),
+                                          direction = "<", quiet = TRUE)))
+```
+
+## Random forest
+
+Feature importance with Gini impurity
+
+```{r}
+#| label: q2-random-forest
+rf_q2 <- ranger(homicide ~ location + domestic + time_bucket + district,
+                data = train_bal_q2, num.trees = 500, importance = "impurity",
+                probability = TRUE, seed = 9)
+
+importance_q2 <- tibble(feature = names(rf_q2$variable.importance),
+                        gini = rf_q2$variable.importance) |>
+  arrange(desc(gini))
+importance_q2
+
+ggplot(importance_q2, aes(gini, reorder(feature, gini))) +
+  geom_col(fill = "steelblue") +
+  labs(title = "Feature importance (random forest, mean decrease in Gini)",
+       x = "Mean decrease in Gini impurity", y = NULL)
+
+p_rf <- predict(rf_q2, test_s_q2)$predictions[, "homicide"]
+```
+
+## Feature engineering
+
+```{r}
+#| label: q2-features
+# one-hot the categories, then scale using the train mean/sd only
+features <- function(d) model.matrix(~ location + domestic + time_bucket + district - 1, data = d)
+
+X_train <- features(train_bal_q2)
+X_test <- features(test_s_q2)
+
+mu <- colMeans(X_train)
+s <- apply(X_train, 2, sd)
+keep <- s > 0
+X_train <- scale(X_train[, keep], center = mu[keep], scale = s[keep])
+X_test <- scale(X_test[, keep], center = mu[keep], scale = s[keep])
+```
+
+## PCA
+
+```{r}
+#| label: q2-pca
+# exploratory: how much the features overlap (knn below uses the original features)
+pca <- prcomp(X_train)
+var_exp <- 100 * pca$sdev^2 / sum(pca$sdev^2)
+n_80 <- which(cumsum(var_exp) >= 80)[1]
+barplot(var_exp, col = "steelblue", ylab = "% variance", xlab = "component",
+        main = paste("PCA:", n_80, "components explain 80% of the variance"))
+round(pca$rotation[, 1:2], 2)   # which features drive PC1 and PC2
+```
+
+## KNN
+
+```{r}
+#| label: q2-knn
+# all features are 0/1 -> lots of identical crimes -> knn can fail with "too many ties",
+# so add a tiny bit of noise
+X_train_j <- X_train + matrix(rnorm(length(X_train), sd = 0.01), nrow(X_train))
+X_test_j <- X_test + matrix(rnorm(length(X_test), sd = 0.01), nrow(X_test))
+
+knn_p <- function(xtr, xte, k){
+  p <- knn(xtr, xte, train_bal_q2$homicide, k = k, prob = TRUE)
+  ifelse(p == "homicide", attr(p, "prob"), 1 - attr(p, "prob"))
+}
+
+# trying a few k's
+ks <- c(5, 15, 25, 51)
+k_auc <- sapply(ks, function(k) get_auc(knn_p(X_train_j, X_test_j, k)))
+plot(ks, k_auc, type = "b", xlab = "k", ylab = "AUC", main = "choosing k")
+k <- ks[which.max(k_auc)]
+
+p_knn <- knn_p(X_train_j, X_test_j, k)
+```
+
+## Model eval
+
+Confusion matrix
+
+```{r}
+#| label: q2-confusion
+pred_q2 <- factor(ifelse(p_knn >= 0.5, "homicide", "other"), levels = c("other", "homicide"))
+cm_q2 <- table(actual = test_s_q2$homicide, predicted = pred_q2)
+cm_q2
+
+tp <- cm_q2["homicide", "homicide"]; fp <- cm_q2["other", "homicide"]; fn <- cm_q2["homicide", "other"]
+c(precision = tp/(tp+fp), recall = tp/(tp+fn))
+# precision is optimistic here bc the test sample is only 10:1, real ratio is way more lopsided
+```
+
+Baseline 'always predict "other"'
+
+```{r}
+#| label: q2-baseline
+mean(test_s_q2$homicide == "other")  # baseline: always say "other"
+```
+
+AUC
+
+```{r}
+#| label: q2-auc
+# AUC: knn vs random forest
+c(knn = get_auc(p_knn), random_forest = get_auc(p_rf))
+
+plot(roc(test_s_q2$homicide, p_knn, quiet = TRUE), col = "steelblue", main = "ROC curves")
+plot(roc(test_s_q2$homicide, p_rf, quiet = TRUE), col = "firebrick", add = TRUE)
+legend("bottomright", c("KNN", "Random forest"), col = c("steelblue", "firebrick"), lwd = 2)
+```
+
+Ablation
+
+```{r}
+#| label: q2-ablation
+# drop one feature at a time and see how much the knn AUC falls
+groups <- c(location = "^location", domestic = "^domestic", time_bucket = "^time_bucket", district = "^district")
+
+ablation_q2 <- tibble(dropped = names(groups),
+                      auc = sapply(groups, function(g){
+                        keep_cols <- !grepl(g, colnames(X_train_j))
+                        get_auc(knn_p(X_train_j[, keep_cols], X_test_j[, keep_cols], k))
+                      })) |>
+  mutate(drop_in_auc = get_auc(p_knn) - auc) |>
+  arrange(desc(drop_in_auc))
+ablation_q2
+```
+
+## Results
+
+\[Key tables / figures for Q2\]
+
+## Discussion
+
+\[What the Q2 results mean\]
+
+# Q3: How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone?
+
+## Approach
+
+How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone? For approaching this question, the Chicago crime dataset appeared most promising by utilizing contexts of time of day, type of offense, location type, police district, and whether the incident was flagged as domestic. Use of Naive Bayes is well-suited to our largely categorical contexts, while remaining fast and interpretable.
+
+Because Naive Bayes works based on how often each category occurs, the majority of preparation was spent exploring the data structure and making categories consistent and manageable. The pulled dataset spanning 2015-2025 straddles label changes which gradually faded into/out of use during our time frame, with locations especially affected. As a result, many labels were merged based on clear overlap in meaning. Missing locations were kept as their own "unknown" category, since missingness appeared to concentrate for particular offenses. Date-time was parsed in order to create buckets for time of day, split into roughly 4 sections (morning, afternoon, evening, night) with an additional fifth bucket to capture times exactly at midnight. This was done after seeing in EDA that a disproportionate number of records were time stamped as occurring exactly at midnight, likely reflecting that these are not actual times. Location descriptions were reduced to the top 25 most frequent labels, with the remainder pooled together under a shared label. Other features of the data like IUCR and offense description were dropped to avoid data leakage.
+
+The model starts from the overall arrest rate. For each predictor, it compares how common the observed category is among arrests with how common it is among non-arrests. Then these comparisons are combined as if the predictors were independent once the outcome is known. Laplace smoothing was used to avoid rare categories producing zero probabilities. Since roughly one in six incidents in the dataset lead to arrest, accuracy alone is misleading as always predicting "no arrest" would score 82.5%. Therefore, precision/recall/F1 was computed at two cutoffs (0.5 default and the overall arrest rate \~0.175) along with AUC and an accompanying ablation analysis. The dataset was split 80/20 for train/test using a fixed seed.
+
+## Modeling data prep
+
+Refining down dataset for use with naive bayes
+
+```{r}
+#| label: q3-prep
+crimes_q3 <- crimes |>
+  # When ranking during EDA, ~92% of incidents were in the top 25 locations
+  # Avoid name conflict with existing "OTHER" label
+  mutate(location = fct_lump_n(location_description, n = 25,
+                               other_level = "ALL OTHER LOCATIONS")) |>
+  # Dropping small frequency `administrative` districts
+  filter(!is.na(district), !district %in% c("031", "061")) |>
+  # Must factor the remaining predictors for naive bayes
+  mutate(
+    arrest = factor(arrest, levels = c(FALSE, TRUE),
+                          labels = c("no_arrest", "arrest")),
+    domestic = factor(domestic, levels = c(FALSE, TRUE),
+                          labels = c("not_domestic", "domestic")),
+    primary_type = factor(primary_type),
+    time_bucket = factor(time_bucket,
+                          levels = c("midnight-exact", "night", "morning",
+                                     "afternoon", "evening")),
+    district = factor(district)
+  ) |>
+  # Using predictors primary_type, location, domestic, time_bucket, district
+  # With district included, other geographic labels excluded
+  # Descriptions, iucr, etc would introduce data leakage
+  select(arrest, primary_type, location, domestic,
+         time_bucket, district)
+```
+
+## Split and model prep
+
+Random 80/20 split, fixed seed
+
+```{r}
+#| label: q3-split
+# Arrest rate varies noticeably by year (26.5% in 2015, 11.8% in 2022)
+# Model should not be viewed as a forecast
+# Year is intentionally excluded, incident-level detail preferred
+set.seed(9)
+
+crimes_q3 <- crimes_q3 |> mutate(row = row_number())
+
+train_q3 <- crimes_q3 |> slice_sample(prop = 0.8)
+test_q3  <- crimes_q3 |> anti_join(train_q3, by = "row")
+```
+
+```{r}
+#| label: q3-naive-bayes
+# laplace = 1 to avoid zero probability for rare combinations across models
+# Full model
+nb_full <- naive_bayes(arrest ~ primary_type + location + domestic +
+                         time_bucket + district,
+                       data = train_q3, laplace = 1)
+
+# crime type only model for comparison
+nb_type <- naive_bayes(arrest ~ primary_type, data = train_q3, laplace = 1)
+
+# Probability of arrest from each
+p_full <- predict(nb_full, newdata = test_q3, type = "prob")[, "arrest"]
+p_type <- predict(nb_type, newdata = test_q3, type = "prob")[, "arrest"]
+```
+
+## Model eval
+
+Confusion matrix
+
+```{r}
+#| label: q3-metrics
+results_q3 <- tibble(actual = test_q3$arrest, full = p_full, type_only = p_type)
+
+# 0.5 threshold is default, using mean arrest rate from train for the comparison
+metrics_q3 <- results_q3 |>
+  pivot_longer(c(full, type_only), names_to = "model", values_to = "p") |>
+  cross_join(tibble(threshold = c(mean(train_q3$arrest == "arrest"), 0.5))) |>
+  mutate(pred = if_else(p >= threshold, "arrest", "no_arrest")) |>
+  group_by(model, threshold) |>
+  summarise(
+    tp = sum(pred == "arrest" & actual == "arrest"),
+    fp = sum(pred == "arrest" & actual == "no_arrest"),
+    fn = sum(pred == "no_arrest" & actual == "arrest"),
+    tn = sum(pred == "no_arrest" & actual == "no_arrest"),
+    .groups = "drop"
+  ) |>
+  mutate(
+    total     = tp + fp + fn + tn,
+    accuracy  = (tp + tn) / total,
+    precision = tp / (tp + fp),
+    recall    = tp / (tp + fn),
+    f1        = 2 * precision * recall / (precision + recall)
+  )
+
+metrics_q3
+nrow(test_q3)
+```
+
+Baseline 'always predict "no arrest" '
+
+```{r}
+#| label: q3-baseline
+# Precision, recall and F1 are 0 by construction of baseline always predicting "no arrest"
+# Effectively an accuracy
+mean(test_q3$arrest == "no_arrest")
+```
+
+AUC
+
+```{r}
+#| label: q3-auc
+auc_full <- auc(roc(test_q3$arrest, p_full, levels = c("no_arrest", "arrest"),
+                    direction = "<", quiet = TRUE))
+auc_type <- auc(roc(test_q3$arrest, p_type, levels = c("no_arrest", "arrest"),
+                    direction = "<", quiet = TRUE))
+
+c(full = as.numeric(auc_full), type_only = as.numeric(auc_type))
+```
+
+Ablation
+
+```{r}
+#| label: q3-ablation
+# Exploring which context provides evidence
+# Refit with each predictor removed in turn, then evaluate AUC impact
+predictors <- c("primary_type", "location", "domestic", "time_bucket", "district")
+
+ablation_q3 <- tibble(dropped = predictors) |>
+  mutate(
+    auc = map_dbl(dropped, \(d) {
+      m <- naive_bayes(reformulate(setdiff(predictors, d), response = "arrest"),
+                       data = train_q3, laplace = 1)
+      p <- predict(m, newdata = test_q3, type = "prob")[, "arrest"]
+      as.numeric(auc(roc(test_q3$arrest, p, levels = c("no_arrest", "arrest"),
+                         direction = "<", quiet = TRUE)))
+    }),
+    drop_in_auc = as.numeric(auc_full) - auc
+  ) |>
+  arrange(desc(drop_in_auc))
+
+ablation_q3
+```
+
+## Results/Discussion
+
+Offense type accounts for nearly all of the model's predictive power. Removing it drops AUC from 0.82 to 0.67, while a model using type alone already reaches 0.81. Not unexpected, the nature of crime data is that it is primarily through the lens of police policy and the activities of law enforcement agents. With this framing, it is easier to appreciate that arrest rate by offense type is close to bimodal: some categories almost always end in arrest (Narcotics, Prostitution) while others seldom do (Motor vehicle theft, Burglary). Location is the one other predictor that added something, raising AUC by roughly 0.013 over type alone, suggesting the setting of an incident carries a little information beyond the type of offense.
+
+What was more surprising was that removing time bucket, the domestic flag, or the district slightly raised AUC, with removing district giving the largest gain. But these differences are small, and one plausible explanation is that this is simply noise from violating the independence assumption underlying Naive Bayes. After all, there is partial overlap between offense type with location, location with district, etc. A natural next step would be to analyze and quantify association between predictors. Similarly, another direction to take the analysis would be to control for year-over-year shifts in arrest rates. Year was deliberately excluded to avoid learning calendar-year enforcement variation over incident-level details. However, because the baseline arrest rate fluctuates substantially across years, year likely acts as a confounder.
+
+# Conclusion
+
+\[comments from the whole data analysis\]
+
+# Limitations & Considerations
+
+- Only **reported** crimes are included; some offenses are under-reported.
+- Results describe **associations**, not causes.
+- Records stamped at exactly midnight likely have unknown times or associated with specific crime types like battery, deceptive practice, criminal damage etc.
+- The data has no incident id, so exact duplicate rows could not be told apart from distinct incidents and were kept.

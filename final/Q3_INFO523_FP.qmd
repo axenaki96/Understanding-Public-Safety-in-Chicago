@@ -1,0 +1,232 @@
+---
+title: "Q3_INFO523_FP"
+author: "Damon Kelson"
+---
+
+## Setup
+
+Loading packages
+
+```{r}
+#| label: setup
+#| message: false
+if (!require("pacman")) 
+  install.packages("pacman")
+
+pacman::p_load(tidyverse, janitor, naivebayes, pROC)
+```
+
+Raw initial data
+
+```{r}
+# Raw, all changes will happen to copies
+
+crimes_raw <- read_csv("Crimes_Jan2015_to_Dec2025.csv")
+```
+
+## Data clean-up
+
+Merging appropriate labels, parsing time, etc.
+
+```{r}
+crimes_q3 <- crimes_raw |>
+  # Convert to snake_case for ease/consistency
+  clean_names() |>
+  mutate(
+    date_time = mdy_hms(date),
+    hour      = hour(date_time),
+    minute    = minute(date_time)
+  ) |>
+  # Different labels seemed to taper off/slowly switch around 2019
+  # IUCR codes match for both CRIMINAL SEXUAL ASSAULT, therefore merging
+  # Location description variations also merged, would otherwise be a proxy for year
+  # `NA` made into `UNKNOWN` location, as this context provides information
+  mutate(primary_type = if_else(primary_type == "CRIM SEXUAL ASSAULT",
+                                "CRIMINAL SEXUAL ASSAULT",
+                                primary_type)) |>
+  mutate(location_description = case_when(
+    is.na(location_description)                              ~ "UNKNOWN",
+    location_description == "PARKING LOT/GARAGE(NON.RESID.)" ~ "PARKING LOT / GARAGE (NON RESIDENTIAL)",
+    location_description == "RESIDENCE PORCH/HALLWAY"        ~ "RESIDENCE - PORCH / HALLWAY",
+    location_description == "OTHER (SPECIFY)"                ~ "OTHER",
+    location_description == "RESIDENTIAL YARD (FRONT/BACK)"  ~ "RESIDENCE - YARD (FRONT / BACK)",
+    location_description == "RESIDENCE-GARAGE"               ~ "RESIDENCE - GARAGE",
+    location_description == "SCHOOL, PUBLIC, BUILDING"       ~ "SCHOOL - PUBLIC BUILDING",
+    location_description == "SCHOOL, PUBLIC, GROUNDS"        ~ "SCHOOL - PUBLIC GROUNDS",
+    location_description == "HOSPITAL BUILDING/GROUNDS"      ~ "HOSPITAL BUILDING / GROUNDS",
+    location_description == "HOTEL/MOTEL"                    ~ "HOTEL / MOTEL",
+    TRUE                                                     ~ location_description
+  )) |>
+  # EDA revealed a disproportionate number of records at exactly midnight, to the minute!
+  # Presumably time-stamped considerably post hoc, should be its own bin
+  # Will call it midnight-exact, debatably could be time-unknown
+  mutate(time_bucket = case_when(
+    hour == 0 & minute == 0 ~ "midnight-exact",
+    hour <= 5               ~ "night",
+    hour <= 11              ~ "morning",
+    hour <= 17              ~ "afternoon",
+    TRUE                    ~ "evening"
+  )) |>
+  # Assuming the `16` district is mislabeled `016`
+  mutate(district = if_else(district == "16", "016", district))
+```
+
+## Modeling data prep
+
+Refining down dataset for use with naive bayes
+
+```{r}
+crimes_model <- crimes_q3 |>
+  # When ranking during EDA, ~92% of incidents were in the top 25 locations
+  # Avoid name conflict with existing "OTHER" label
+  mutate(location = fct_lump_n(location_description, n = 25,
+                               other_level = "ALL OTHER LOCATIONS")) |>
+  # Dropping small frequency `administrative` districts
+  filter(!is.na(district), !district %in% c("031", "061")) |>
+  # Must factor the remaining predictors for naive bayes
+  mutate(
+    arrest = factor(arrest, levels = c(FALSE, TRUE),
+                          labels = c("no_arrest", "arrest")),
+    domestic = factor(domestic, levels = c(FALSE, TRUE),
+                          labels = c("not_domestic", "domestic")),
+    primary_type = factor(primary_type),
+    time_bucket = factor(time_bucket,
+                          levels = c("midnight-exact", "night", "morning",
+                                     "afternoon", "evening")),
+    district = factor(district)
+  ) |>
+  # Using predictors primary_type, location, domestic, time_bucket, district
+  # With district included, other geographic labels excluded
+  # Descriptions, iucr, etc would introduce data leakage
+  select(arrest, primary_type, location, domestic,
+         time_bucket, district)
+```
+
+## Split and model prep
+
+Random 80/20 split, fixed seed
+
+```{r}
+# Arrest rate varies noticeably by year (26.5% in 2015, 11.8% in 2022)
+# Model should not be viewed as a forecast
+# Year is intentionally excluded, incident-level detail preferred
+set.seed(9)
+
+crimes_model <- crimes_model |> mutate(row = row_number())
+
+train <- crimes_model |> slice_sample(prop = 0.8)
+test  <- crimes_model |> anti_join(train, by = "row")
+```
+
+```{r}
+#| warning: false
+# laplace = 1 to avoid zero probability for rare combinations across models
+# Full model
+nb_full <- naive_bayes(arrest ~ primary_type + location + domestic +
+                         time_bucket + district,
+                       data = train, laplace = 1)
+
+# crime type only model for comparison
+nb_type <- naive_bayes(arrest ~ primary_type, data = train, laplace = 1)
+
+# Probability of arrest from each
+p_full <- predict(nb_full, newdata = test, type = "prob")[, "arrest"]
+p_type <- predict(nb_type, newdata = test, type = "prob")[, "arrest"]
+```
+
+## Model eval
+
+Confusion matrix
+
+```{r}
+results <- tibble(actual = test$arrest, full = p_full, type_only = p_type)
+
+# 0.5 threshold is default, using mean arrest rate from train for the comparison
+metrics <- results |>
+  pivot_longer(c(full, type_only), names_to = "model", values_to = "p") |>
+  cross_join(tibble(threshold = c(mean(train$arrest == "arrest"), 0.5))) |>
+  mutate(pred = if_else(p >= threshold, "arrest", "no_arrest")) |>
+  group_by(model, threshold) |>
+  summarise(
+    tp = sum(pred == "arrest" & actual == "arrest"),
+    fp = sum(pred == "arrest" & actual == "no_arrest"),
+    fn = sum(pred == "no_arrest" & actual == "arrest"),
+    tn = sum(pred == "no_arrest" & actual == "no_arrest"),
+    .groups = "drop"
+  ) |>
+  mutate(
+    total     = tp + fp + fn + tn,
+    accuracy  = (tp + tn) / total,
+    precision = tp / (tp + fp),
+    recall    = tp / (tp + fn),
+    f1        = 2 * precision * recall / (precision + recall)
+  )
+
+metrics
+nrow(test)
+```
+
+Baseline 'always predict "no arrest" '
+
+```{r}
+# Precision, recall and F1 are 0 by construction of baseline always predicting "no arrest"
+# Effectively an accuracy
+mean(test$arrest == "no_arrest")
+```
+
+AUC
+
+```{r}
+auc_full <- auc(roc(test$arrest, p_full, levels = c("no_arrest", "arrest"),
+                    direction = "<", quiet = TRUE))
+auc_type <- auc(roc(test$arrest, p_type, levels = c("no_arrest", "arrest"),
+                    direction = "<", quiet = TRUE))
+
+c(full = as.numeric(auc_full), type_only = as.numeric(auc_type))
+```
+
+Ablation
+
+```{r}
+#| warning: false
+# Exploring which context provides evidence
+# Refit with each predictor removed in turn, then evaluate AUC impact
+predictors <- c("primary_type", "location", "domestic", "time_bucket", "district")
+
+ablation <- tibble(dropped = predictors) |>
+  mutate(
+    auc = map_dbl(dropped, \(d) {
+      m <- naive_bayes(reformulate(setdiff(predictors, d), response = "arrest"),
+                       data = train, laplace = 1)
+      p <- predict(m, newdata = test, type = "prob")[, "arrest"]
+      as.numeric(auc(roc(test$arrest, p, levels = c("no_arrest", "arrest"),
+                         direction = "<", quiet = TRUE)))
+    }),
+    drop_in_auc = as.numeric(auc_full) - auc
+  ) |>
+  arrange(desc(drop_in_auc))
+
+ablation
+```
+
+## Drafts for sections (language/discussion, no renders or outputs)
+
+### Introduction
+
+How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone? For approaching this question, the Chicago crime dataset appeared most promising by utilizing contexts of time of day, type of offense, location type, police district, and whether the incident was flagged as domestic. Use of Naive Bayes is well-suited to our largely categorical contexts, while remaining fast and interpretable.
+
+### Approach/Methodology
+
+Because Naive Bayes works based on how often each category occurs, the majority of preparation was spent exploring the data structure and making categories consistent and manageable. The pulled dataset spanning 2015-2025 straddles label changes which gradually faded into/out of use during our time frame, with locations especially affected. As a result, many labels were merged based on clear overlap in meaning. Missing locations were kept as their own "unknown" category, since missingness appeared to concentrate for particular offenses. Date-time was parsed in order to create buckets for time of day, split into roughly 4 sections (morning, afternoon, evening, night) with an additional fifth bucket to capture times exactly at midnight. This was done after seeing in EDA that a disproportionate number of records were time stamped as occurring exactly at midnight, likely reflecting that these are not actual times. Location descriptions were reduced to the top 25 most frequent labels, with the remainder pooled together under a shared label. Other features of the data like IUCR and offense description were dropped to avoid data leakage.
+
+The model starts from the overall arrest rate. For each predictor, it compares how common the observed category is among arrests with how common it is among non-arrests. Then these comparisons are combined as if the predictors were independent once the outcome is known. Laplace smoothing was used to avoid rare categories producing zero probabilities. Since roughly one in six incidents in the dataset lead to arrest, accuracy alone is misleading as always predicting "no arrest" would score 82.5%. Therefore, precision/recall/F1 was computed at two cutoffs (0.5 default and the overall arrest rate \~0.175) along with AUC and an accompanying ablation analysis. The dataset was split 80/20 for train/test using a fixed seed.
+
+### Data Analysis
+
+This section will mostly be about the renders, not very wordy!
+
+### Discussion
+
+Offense type accounts for nearly all of the model's predictive power. Removing it drops AUC from 0.82 to 0.67, while a model using type alone already reaches 0.81. Not unexpected, the nature of crime data is that it is primarily through the lens of police policy and the activities of law enforcement agents. With this framing, it is easier to appreciate that arrest rate by offense type is close to bimodal: some categories almost always end in arrest (Narcotics, Prostitution) while others seldom do (Motor vehicle theft, Burglary). Location is the one other predictor that added something, raising AUC by roughly 0.013 over type alone, suggesting the setting of an incident carries a little information beyond the type of offense.
+
+What was more surprising was that removing time bucket, the domestic flag, or the district slightly raised AUC, with removing district giving the largest gain. But these differences are small, and one plausible explanation is that this is simply noise from violating the independence assumption underlying Naive Bayes. After all, there is partial overlap between offense type with location, location with district, etc. A natural next step would be to analyze and quantify association between predictors. Similarly, another direction to take the analysis would be to control for year-over-year shifts in arrest rates. Year was deliberately excluded to avoid learning calendar-year enforcement variation over incident-level details. However, because the baseline arrest rate fluctuates substantially across years, year likely acts as a confounder.
