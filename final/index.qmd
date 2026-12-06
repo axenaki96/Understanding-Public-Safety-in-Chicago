@@ -1,0 +1,8 @@
+# Introduction {.unnumbered}
+
+This report studies crime in Chicago (2015-2025) using the City of Chicago crime data.
+Each chapter answers one question:
+
+1. Where homicide happens and what context goes with it - AX
+2. ... - Abi
+3. What predicts an arrest - Damon Kelson

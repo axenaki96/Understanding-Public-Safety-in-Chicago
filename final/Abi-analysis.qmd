@@ -1,0 +1,287 @@
+---
+title: "Understanding Public Safety in Chicago — Abi's Analysis"
+subtitle: "Q1a: Seasonal/annual crime patterns | Q1b: Crime change since COVID"
+---
+
+```{r}
+#| label: load-data
+#| message: false
+#| warning: false
+
+library(tidyverse)
+library(lubridate)
+library(forecast)
+library(plotly)
+
+start_year <- 2015
+end_year   <- 2025
+
+data_dir <- "data/raw"
+dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+
+crime_data <- map_dfr(start_year:end_year, function(yr) {
+  cache_file <- file.path(data_dir, paste0("chicago_crimes_", yr, ".rds"))
+
+  if (file.exists(cache_file)) {
+    return(readRDS(cache_file))
+  }
+
+  base_url <- "https://data.cityofchicago.org/resource/ijzp-q8t2.json"
+  query <- paste0("?$where=year=", yr, "&$limit=500000")
+
+  attempt <- 1
+  max_attempts <- 3
+  result <- NULL
+
+  while (attempt <= max_attempts && is.null(result)) {
+    res <- tryCatch(
+      jsonlite::fromJSON(paste0(base_url, query), flatten = TRUE),
+      error = function(e) NULL
+    )
+    if (!is.null(res)) {
+      result <- res
+    } else {
+      Sys.sleep(2)
+      attempt <- attempt + 1
+    }
+  }
+
+  if (!is.null(result)) {
+    result <- result |> mutate(across(everything(), as.character))
+    saveRDS(result, cache_file)
+  }
+
+  result
+})
+```
+
+```{r}
+#| label: eda
+#| message: false
+#| warning: false
+
+glimpse(crime_data)
+
+na_summary <- crime_data |>
+  summarise(across(everything(), ~ sum(is.na(.)))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "n_missing") |>
+  arrange(desc(n_missing))
+na_summary
+
+blank_summary <- crime_data |>
+  summarise(across(where(is.character), ~ sum(. == "", na.rm = TRUE))) |>
+  pivot_longer(everything(), names_to = "column", values_to = "n_blank") |>
+  arrange(desc(n_blank))
+blank_summary
+
+sum(duplicated(crime_data$id))
+
+crime_data |>
+  summarise(across(c(primary_type, description, location_description),
+                    n_distinct))
+```
+
+```{r}
+#| label: cleaning
+#| message: false
+#| warning: false
+
+crimes <- crime_data |>
+  mutate(
+    date = as_date(ymd_hms(date)),
+    year = year(date),
+    month = floor_date(date, "month"),
+    month_num = month(date),
+    season = case_when(
+      month_num %in% c(12, 1, 2) ~ "Winter",
+      month_num %in% c(3, 4, 5)  ~ "Spring",
+      month_num %in% c(6, 7, 8)  ~ "Summer",
+      month_num %in% c(9, 10, 11) ~ "Fall"
+    ),
+    covid_period = case_when(
+      year < 2020 ~ "Pre-COVID",
+      year %in% c(2020, 2021) ~ "COVID",
+      year > 2021 ~ "Post-COVID"
+    ),
+    covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
+  ) |>
+  filter(!is.na(date))
+```
+
+```{r}
+#| label: crime-category
+#| message: false
+#| warning: false
+
+category_order <- c(
+  "Property Crime", "Violent Crime", "Fraud / Deception", "Drug & Weapons",
+  "Other", "Sexual Offenses", "Crimes Against Vulnerable Persons", "Public Order"
+)
+
+category_colors <- setNames(
+  c("#257de0", "#f47230", "#00b894", "#f2a600",
+    "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"),
+  category_order
+)
+
+crimes <- crimes |>
+  mutate(
+    crime_category = case_when(
+      primary_type %in% c("THEFT", "BURGLARY", "MOTOR VEHICLE THEFT",
+                           "CRIMINAL DAMAGE", "ARSON", "CRIMINAL TRESPASS") ~ "Property Crime",
+      primary_type %in% c("ASSAULT", "BATTERY", "ROBBERY", "HOMICIDE",
+                           "INTIMIDATION") ~ "Violent Crime",
+      primary_type %in% c("DECEPTIVE PRACTICE", "FORGERY") ~ "Fraud / Deception",
+      primary_type %in% c("NARCOTICS", "OTHER NARCOTIC VIOLATION",
+                           "WEAPONS VIOLATION") ~ "Drug & Weapons",
+      primary_type %in% c("CRIM SEXUAL ASSAULT", "SEX OFFENSE",
+                           "PROSTITUTION", "HUMAN TRAFFICKING") ~ "Sexual Offenses",
+      primary_type %in% c("OFFENSE INVOLVING CHILDREN", "KIDNAPPING",
+                           "STALKING") ~ "Crimes Against Vulnerable Persons",
+      primary_type %in% c("PUBLIC PEACE VIOLATION", "LIQUOR LAW VIOLATION",
+                           "GAMBLING", "OBSCENITY", "PUBLIC INDECENCY") ~ "Public Order",
+      TRUE ~ "Other"
+    ),
+    crime_category = factor(crime_category, levels = category_order)
+  )
+```
+
+```{r}
+#| label: q1a-season-scatter
+#| message: false
+#| warning: false
+
+p1 <- crimes |>
+  count(year, season) |>
+  ggplot(aes(year, n, color = season)) +
+  geom_point(size = 2.5, alpha = 0.85) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Crime counts by year and season",
+       x = "Year", y = "Crime Count", color = "Season")
+p1
+```
+
+```{r}
+#| label: q1a-annual-total
+#| message: false
+#| warning: false
+
+annual_total <- crimes |> count(year)
+
+p2 <- ggplot(annual_total, aes(year, n)) +
+  geom_line(linewidth = 0.9, color = "#257de0") +
+  geom_point(size = 2.5, color = "#257de0") +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Total crime by year, 2015-2025",
+       x = "Year", y = "Crime Count")
+p2
+```
+
+```{r}
+#| label: q1b-category-mix
+#| message: false
+#| warning: false
+
+category_mix <- crimes |>
+  count(covid_period, crime_category) |>
+  group_by(covid_period) |>
+  mutate(
+    n_years = case_when(
+      covid_period == "Pre-COVID"  ~ 5,
+      covid_period == "COVID"      ~ 2,
+      covid_period == "Post-COVID" ~ 4
+    ),
+    n_per_year = n / n_years
+  ) |>
+  ungroup()
+
+p5 <- ggplot(category_mix, aes(covid_period, n_per_year, fill = crime_category)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(values = category_colors) +
+  labs(title = "Average annual crime by category, across COVID periods",
+       x = "Period", y = "Average Crime Count per Year", fill = "Category")
+p5
+```
+
+```{r}
+#| label: stl-decomposition
+#| message: false
+#| warning: false
+
+monthly_total <- crimes |> count(month) |> arrange(month)
+
+ts_monthly <- ts(monthly_total$n,
+                  start = c(year(min(monthly_total$month)), month(min(monthly_total$month))),
+                  frequency = 12)
+
+stl_fit <- stl(ts_monthly, s.window = "periodic")
+plot(stl_fit, main = "STL Decomposition of Monthly Crime Counts (2015-2025)")
+```
+
+```{r}
+#| label: holt-forecast-annual
+#| message: false
+#| warning: false
+
+pre_covid_annual_ts <- annual_total |> filter(year <= 2019)
+
+ts_annual_pre <- ts(pre_covid_annual_ts$n, start = min(pre_covid_annual_ts$year), frequency = 1)
+
+n_forecast_annual <- nrow(annual_total) - nrow(pre_covid_annual_ts)
+holt_fit_annual    <- holt(ts_annual_pre, h = n_forecast_annual)
+
+forecast_annual_df <- tibble(
+  year     = annual_total$year[(nrow(pre_covid_annual_ts) + 1):nrow(annual_total)],
+  forecast = as.numeric(holt_fit_annual$mean),
+  lo95     = as.numeric(holt_fit_annual$lower[, "95%"]),
+  hi95     = as.numeric(holt_fit_annual$upper[, "95%"])
+)
+
+p6 <- ggplot() +
+  geom_line(data = annual_total, aes(year, n), color = "black", linewidth = 0.8) +
+  geom_point(data = annual_total, aes(year, n), color = "black", size = 2) +
+  geom_ribbon(data = forecast_annual_df, aes(year, ymin = lo95, ymax = hi95), fill = "steelblue", alpha = 0.2) +
+  geom_line(data = forecast_annual_df, aes(year, forecast), color = "steelblue", linewidth = 1, linetype = "dashed") +
+  geom_point(data = forecast_annual_df, aes(year, forecast), color = "steelblue", size = 2) +
+  geom_vline(xintercept = 2019.5, linetype = "dotted") +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Actual crime vs. Holt forecast from pre-COVID trend (annual)",
+       subtitle = "Dashed line = forecast if pre-2020 trend had continued; shaded band = 95% interval",
+       x = "Year", y = "Annual Crime Count")
+p6
+```
+
+```{r}
+#| label: annual-deviation
+#| message: false
+#| warning: false
+
+pre_covid_avg <- annual_total |> filter(year <= 2019) |> pull(n) |> mean()
+
+annual_deviation_full <- annual_total |>
+  mutate(
+    avg_deviation_pct = round(100 * (n - pre_covid_avg) / pre_covid_avg, 1),
+    covid_period = case_when(
+      year <= 2019 ~ "Pre-COVID",
+      year %in% c(2020, 2021) ~ "COVID",
+      TRUE ~ "Post-COVID"
+    ),
+    covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
+  )
+
+p8 <- ggplot(annual_deviation_full, aes(year, avg_deviation_pct, fill = covid_period)) +
+  geom_col(width = 0.6) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_text(aes(label = paste0(avg_deviation_pct, "%")),
+            vjust = ifelse(annual_deviation_full$avg_deviation_pct >= 0, -0.5, 1.3), size = 3) +
+  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_y_continuous(labels = function(x) paste0(x, "%")) +
+  labs(title = "Annual crime change relative to the pre-COVID average",
+       subtitle = "Baseline = average annual crime count, 2015-2019",
+       x = "Year", y = "% change from pre-COVID average", fill = "Period")
+p8
+```

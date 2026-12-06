@@ -1,0 +1,23 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Crime and Public Safety in Chicago"
+  author: ["AX", "Abi", "Damon Kelson"]
+  chapters:
+    - index.qmd
+    - AX-analysis.qmd
+    - Abi-analysis.qmd
+    - Q3_INFO523_FP.qmd
+
+format: typst
+
+execute:
+  freeze: auto
+  warning: false
+  message: false
+
+knitr:
+  opts_knit:
+    root.dir: ".."
