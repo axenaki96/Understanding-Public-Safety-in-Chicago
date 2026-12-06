@@ -16,7 +16,7 @@ format:
       x: 1in
       y: 1in
 execute:
-  echo: true
+  echo: false
   warning: false
   message: false
 editor: visual
@@ -560,20 +560,21 @@ ablation_q2
 
 # Q3: How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone?
 
-## Approach
+## Introduction
 
 How much can we say about whether an incident leads to an arrest, based off of simple categorical context alone? For approaching this question, the Chicago crime dataset appeared most promising by utilizing contexts of time of day, type of offense, location type, police district, and whether the incident was flagged as domestic. Use of Naive Bayes is well-suited to our largely categorical contexts, while remaining fast and interpretable.
 
+## Approach
+
 Because Naive Bayes works based on how often each category occurs, the majority of preparation was spent exploring the data structure and making categories consistent and manageable. The pulled dataset spanning 2015-2025 straddles label changes which gradually faded into/out of use during our time frame, with locations especially affected. As a result, many labels were merged based on clear overlap in meaning. Missing locations were kept as their own "unknown" category, since missingness appeared to concentrate for particular offenses. Date-time was parsed in order to create buckets for time of day, split into roughly 4 sections (morning, afternoon, evening, night) with an additional fifth bucket to capture times exactly at midnight. This was done after seeing in EDA that a disproportionate number of records were time stamped as occurring exactly at midnight, likely reflecting that these are not actual times. Location descriptions were reduced to the top 25 most frequent labels, with the remainder pooled together under a shared label. Other features of the data like IUCR and offense description were dropped to avoid data leakage.
 
-The model starts from the overall arrest rate. For each predictor, it compares how common the observed category is among arrests with how common it is among non-arrests. Then these comparisons are combined as if the predictors were independent once the outcome is known. Laplace smoothing was used to avoid rare categories producing zero probabilities. Since roughly one in six incidents in the dataset lead to arrest, accuracy alone is misleading as always predicting "no arrest" would score 82.5%. Therefore, precision/recall/F1 was computed at two cutoffs (0.5 default and the overall arrest rate \~0.175) along with AUC and an accompanying ablation analysis. The dataset was split 80/20 for train/test using a fixed seed.
+The model starts from the overall arrest rate. For each predictor, it compares how common the observed category is among arrests with how common it is among non-arrests. Then these comparisons are combined as if the predictors were independent once the outcome is known. Laplace smoothing was used to avoid rare categories producing zero probabilities. Since roughly one in six incidents in the dataset lead to arrest, accuracy alone is misleading as always predicting "no arrest" would score 82.5%. Therefore, precision/recall/F1 was computed at two cutoffs (0.5 default and the overall arrest rate 0.175) along with AUC and an accompanying ablation analysis. The dataset was split 80/20 for train/test using a fixed seed.
 
-## Modeling data prep
-
-Refining down dataset for use with naive bayes
+## Data Analysis and Results
 
 ```{r}
 #| label: q3-prep
+#| include: false
 crimes_q3 <- crimes |>
   # When ranking during EDA, ~92% of incidents were in the top 25 locations
   # Avoid name conflict with existing "OTHER" label
@@ -600,12 +601,9 @@ crimes_q3 <- crimes |>
          time_bucket, district)
 ```
 
-## Split and model prep
-
-Random 80/20 split, fixed seed
-
 ```{r}
 #| label: q3-split
+#| include: false
 # Arrest rate varies noticeably by year (26.5% in 2015, 11.8% in 2022)
 # Model should not be viewed as a forecast
 # Year is intentionally excluded, incident-level detail preferred
@@ -619,6 +617,7 @@ test_q3  <- crimes_q3 |> anti_join(train_q3, by = "row")
 
 ```{r}
 #| label: q3-naive-bayes
+#| include: false
 # laplace = 1 to avoid zero probability for rare combinations across models
 # Full model
 nb_full <- naive_bayes(arrest ~ primary_type + location + domestic +
@@ -633,12 +632,9 @@ p_full <- predict(nb_full, newdata = test_q3, type = "prob")[, "arrest"]
 p_type <- predict(nb_type, newdata = test_q3, type = "prob")[, "arrest"]
 ```
 
-## Model eval
-
-Confusion matrix
-
 ```{r}
 #| label: q3-metrics
+#| include: false
 results_q3 <- tibble(actual = test_q3$arrest, full = p_full, type_only = p_type)
 
 # 0.5 threshold is default, using mean arrest rate from train for the comparison
@@ -666,19 +662,17 @@ metrics_q3
 nrow(test_q3)
 ```
 
-Baseline 'always predict "no arrest" '
-
 ```{r}
 #| label: q3-baseline
+#| include: false
 # Precision, recall and F1 are 0 by construction of baseline always predicting "no arrest"
 # Effectively an accuracy
 mean(test_q3$arrest == "no_arrest")
 ```
 
-AUC
-
 ```{r}
 #| label: q3-auc
+#| include: false
 auc_full <- auc(roc(test_q3$arrest, p_full, levels = c("no_arrest", "arrest"),
                     direction = "<", quiet = TRUE))
 auc_type <- auc(roc(test_q3$arrest, p_type, levels = c("no_arrest", "arrest"),
@@ -687,10 +681,9 @@ auc_type <- auc(roc(test_q3$arrest, p_type, levels = c("no_arrest", "arrest"),
 c(full = as.numeric(auc_full), type_only = as.numeric(auc_type))
 ```
 
-Ablation
-
 ```{r}
 #| label: q3-ablation
+#| include: false
 # Exploring which context provides evidence
 # Refit with each predictor removed in turn, then evaluate AUC impact
 predictors <- c("primary_type", "location", "domestic", "time_bucket", "district")
@@ -711,11 +704,57 @@ ablation_q3 <- tibble(dropped = predictors) |>
 ablation_q3
 ```
 
+Arrest rate for the 12 most common offense types (roughly 96% of incidents):
+
+```{r}
+overall_rate_q3 <- mean(crimes_q3$arrest == "arrest")
+
+crimes_q3 |>
+  group_by(primary_type) |>
+  summarise(n = n(), arrest_rate = mean(arrest == "arrest")) |>
+  slice_max(n, n = 12) |>
+  ggplot(aes(arrest_rate, fct_reorder(primary_type, arrest_rate))) +
+  geom_col() +
+  geom_vline(xintercept = overall_rate_q3, linetype = "dashed") +
+  scale_x_continuous(labels = scales::percent) +
+  labs(title = "Arrest rate by offense type",
+       subtitle = "12 most common types; dashed line = overall arrest rate",
+       x = NULL, y = NULL)
+```
+
+Always predicting "no arrest" is correct for 82.5% of test incidents but would identify none of the arrests (recall 0, AUC 0.5 by construction). Table below compares the two baselines:
+
+```{r}
+#| message: false
+# Table 1: baseline + both models, both cutoffs
+metrics_q3 |>
+  mutate(auc = if_else(model == "full", as.numeric(auc_full), as.numeric(auc_type))) |>
+  select(model, threshold, accuracy, precision, recall, f1, auc) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  knitr::kable(col.names = c("Model", "Cutoff", "Accuracy", "Precision", "Recall", "F1", "AUC"))
+```
+
+Using offense type alone, the model reaches an AUC of 0.808. Adding location, time of day, domestic, and district raises it to 0.821. With default 0.5 cutoff, full model achieves 0.816 precision which is decent, but only achieves a recall of 0.424 and an accuracy of 0.881. In other words, it is decently correct when it does flag an incident, but only catches 42% of arrests.
+
+AUC ablation analysis:
+
+```{r}
+#| message: false
+# Table 2: ablation. Contribution = full AUC minus AUC without that predictor,
+# so positive = the predictor helps, negative = the model does better without it.
+ablation_q3 |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  knitr::kable(col.names = c("Predictor removed", "AUC without it", "Contribution"),
+               caption = "Contribution = full-model AUC minus AUC without the predictor. Negative = model did slightly better without it.")
+```
+
+When each predictor is removed in turn from the full model, primary type has by far the biggest effect on AUC. Second to primary type, and the only other predictor with a positive effect on the model, is location. All others negatively impact the model (by less than 0.004)
+
 ## Results/Discussion
 
-Offense type accounts for nearly all of the model's predictive power. Removing it drops AUC from 0.82 to 0.67, while a model using type alone already reaches 0.81. Not unexpected, the nature of crime data is that it is primarily through the lens of police policy and the activities of law enforcement agents. With this framing, it is easier to appreciate that arrest rate by offense type is close to bimodal: some categories almost always end in arrest (Narcotics, Prostitution) while others seldom do (Motor vehicle theft, Burglary). Location is the one other predictor that added something, raising AUC by roughly 0.013 over type alone, suggesting the setting of an incident carries a little information beyond the type of offense.
+Offense type accounts for nearly all of the model's predictive power. Removing it drops AUC from 0.82 to 0.67, while a model using type alone already reaches 0.81. Not unexpected, the nature of crime data is that it is primarily through the lens of police policy and the activities of law enforcement agents; in other words, certain offense-types imply an arrest was likely made or not. This means arrest rate by offense type is close to bimodal: some categories almost always end in arrest (Narcotics) while others seldom do (Motor vehicle theft, Burglary). Location is the one other predictor that added something, raising AUC by roughly 0.016 over type alone, suggesting the setting of an incident carries a little information beyond the type of offense.
 
-What was more surprising was that removing time bucket, the domestic flag, or the district slightly raised AUC, with removing district giving the largest gain. But these differences are small, and one plausible explanation is that this is simply noise from violating the independence assumption underlying Naive Bayes. After all, there is partial overlap between offense type with location, location with district, etc. A natural next step would be to analyze and quantify association between predictors. Similarly, another direction to take the analysis would be to control for year-over-year shifts in arrest rates. Year was deliberately excluded to avoid learning calendar-year enforcement variation over incident-level details. However, because the baseline arrest rate fluctuates substantially across years, year likely acts as a confounder.
+What was more surprising was that removing time bucket, the domestic flag, or the district slightly raised AUC, with removing district giving the largest gain. But these differences are small, and one plausible explanation is that this is simply distortion from violating the independence assumption underlying Naive Bayes. After all, there is partial overlap between offense type with location, location with district, etc. A natural next step would be to analyze and quantify association between predictors. Similarly, another direction to take the analysis would be to control for year-over-year shifts in arrest rates. Year was deliberately excluded to avoid learning calendar-year enforcement variation over incident-level details. However, because the baseline arrest rate fluctuates substantially across years, year likely acts as a confounder.
 
 # Conclusion
 
