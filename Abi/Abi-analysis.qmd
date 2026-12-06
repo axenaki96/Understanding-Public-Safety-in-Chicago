@@ -1,8 +1,10 @@
 ---
 title: "Understanding Public Safety in Chicago — Abi's Analysis"
-subtitle: "Q1a: Seasonal/annual crime patterns | Q1b: Crime change since COVID"
+subtitle: "Question 1: How crime varies by season (a) and how it has changed since COVID (b)"
 format: html
 editor: visual
+execute:
+  echo: false
 ---
 
 ```{r}
@@ -10,10 +12,10 @@ editor: visual
 #| message: false
 #| warning: false
 
+# Load packages
 library(tidyverse)
 library(lubridate)
 library(forecast)
-library(plotly)
 
 start_year <- 2015
 end_year   <- 2025
@@ -21,7 +23,9 @@ end_year   <- 2025
 data_dir <- "data/raw"
 dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
 
-crime_data <- map_dfr(start_year:end_year, function(yr) {
+# Pull data year by year, caching each year locally so repeated
+# renders don't have to re-download everything
+crimes_raw <- map_dfr(start_year:end_year, function(yr) {
   cache_file <- file.path(data_dir, paste0("chicago_crimes_", yr, ".rds"))
 
   if (file.exists(cache_file)) {
@@ -62,25 +66,42 @@ crime_data <- map_dfr(start_year:end_year, function(yr) {
 #| message: false
 #| warning: false
 
-glimpse(crime_data)
+# Check structure
+glimpse(crimes_raw)
 
-na_summary <- crime_data |>
+# Check missing values
+na_summary <- crimes_raw |>
   summarise(across(everything(), ~ sum(is.na(.)))) |>
   pivot_longer(everything(), names_to = "column", values_to = "n_missing") |>
   arrange(desc(n_missing))
 na_summary
 
-blank_summary <- crime_data |>
+# Check blank strings
+blank_summary <- crimes_raw |>
   summarise(across(where(is.character), ~ sum(. == "", na.rm = TRUE))) |>
   pivot_longer(everything(), names_to = "column", values_to = "n_blank") |>
   arrange(desc(n_blank))
 blank_summary
 
-sum(duplicated(crime_data$id))
+# Check for duplicates
+sum(duplicated(crimes_raw$id))
 
-crime_data |>
-  summarise(across(c(primary_type, description, location_description),
+# Check cardinality of key fields
+crimes_raw |>
+  summarise(across(c(primary_type, description, location_description, arrest, domestic),
                     n_distinct))
+
+# Check record counts by year
+crimes_raw |> count(year)
+
+# Check arrest/domestic flags
+crimes_raw |> count(arrest)
+crimes_raw |> count(domestic)
+
+# Check date range
+crimes_raw |>
+  mutate(date = as_date(ymd_hms(date))) |>
+  summarise(min_date = min(date, na.rm = TRUE), max_date = max(date, na.rm = TRUE))
 ```
 
 ```{r}
@@ -88,18 +109,25 @@ crime_data |>
 #| message: false
 #| warning: false
 
-crimes <- crime_data |>
+rows_before <- nrow(crimes_raw)
+
+# Parse dates and create derived columns
+crimes <- crimes_raw |>
   mutate(
     date = as_date(ymd_hms(date)),
     year = year(date),
     month = floor_date(date, "month"),
     month_num = month(date),
+
+    # Create season column
     season = case_when(
       month_num %in% c(12, 1, 2) ~ "Winter",
       month_num %in% c(3, 4, 5)  ~ "Spring",
       month_num %in% c(6, 7, 8)  ~ "Summer",
       month_num %in% c(9, 10, 11) ~ "Fall"
     ),
+
+    # Create COVID period column
     covid_period = case_when(
       year < 2020 ~ "Pre-COVID",
       year %in% c(2020, 2021) ~ "COVID",
@@ -107,45 +135,37 @@ crimes <- crime_data |>
     ),
     covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
   ) |>
-  filter(!is.na(date))
+  # Remove rows with missing date or crime type
+  filter(!is.na(date), !is.na(primary_type), primary_type != "")
+
+rows_after <- nrow(crimes)
+rows_removed <- rows_before - rows_after
+
+# Report cleaning results
+cat("Rows before cleaning:", rows_before, "\n")
+cat("Rows after removing missing/invalid dates or crime types:", rows_after, "\n")
+cat("Rows removed:", rows_removed,
+    paste0("(", round(100 * rows_removed / rows_before, 3), "%)\n"))
 ```
 
 ```{r}
-#| label: crime-category
+#| label: eda-crime-by-season
 #| message: false
 #| warning: false
 
-category_order <- c(
-  "Property Crime", "Violent Crime", "Fraud / Deception", "Drug & Weapons",
-  "Other", "Sexual Offenses", "Crimes Against Vulnerable Persons", "Public Order"
-)
+# Top crime type for each season, within each year
+season_top_type <- crimes |>
+  count(year, season, primary_type) |>
+  group_by(year, season) |>
+  slice_max(n, n = 1, with_ties = FALSE) |>
+  ungroup()
 
-category_colors <- setNames(
-  c("#257de0", "#f47230", "#00b894", "#f2a600",
-    "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"),
-  category_order
-)
-
-crimes <- crimes |>
-  mutate(
-    crime_category = case_when(
-      primary_type %in% c("THEFT", "BURGLARY", "MOTOR VEHICLE THEFT",
-                           "CRIMINAL DAMAGE", "ARSON", "CRIMINAL TRESPASS") ~ "Property Crime",
-      primary_type %in% c("ASSAULT", "BATTERY", "ROBBERY", "HOMICIDE",
-                           "INTIMIDATION") ~ "Violent Crime",
-      primary_type %in% c("DECEPTIVE PRACTICE", "FORGERY") ~ "Fraud / Deception",
-      primary_type %in% c("NARCOTICS", "OTHER NARCOTIC VIOLATION",
-                           "WEAPONS VIOLATION") ~ "Drug & Weapons",
-      primary_type %in% c("CRIM SEXUAL ASSAULT", "SEX OFFENSE",
-                           "PROSTITUTION", "HUMAN TRAFFICKING") ~ "Sexual Offenses",
-      primary_type %in% c("OFFENSE INVOLVING CHILDREN", "KIDNAPPING",
-                           "STALKING") ~ "Crimes Against Vulnerable Persons",
-      primary_type %in% c("PUBLIC PEACE VIOLATION", "LIQUOR LAW VIOLATION",
-                           "GAMBLING", "OBSCENITY", "PUBLIC INDECENCY") ~ "Public Order",
-      TRUE ~ "Other"
-    ),
-    crime_category = factor(crime_category, levels = category_order)
-  )
+# How many years each crime type held the top spot, per season
+# (tells you whether the "winner" is consistent year to year)
+season_top_type |>
+  count(season, primary_type, sort = TRUE) |>
+  group_by(season) |>
+  slice_max(n, n = 3)
 ```
 
 ```{r}
@@ -153,59 +173,16 @@ crimes <- crimes |>
 #| message: false
 #| warning: false
 
-p1 <- crimes |>
+# Plot crime count by year and season
+seasonal_scatter <- crimes |>
   count(year, season) |>
   ggplot(aes(year, n, color = season)) +
   geom_point(size = 2.5, alpha = 0.85) +
-  scale_x_continuous(breaks = scales::pretty_breaks()) +
+  scale_x_continuous(breaks = seq(2015, 2025, by = 2)) +
   scale_y_continuous(labels = scales::comma) +
   labs(title = "Crime counts by year and season",
        x = "Year", y = "Crime Count", color = "Season")
-p1
-```
-
-```{r}
-#| label: q1a-annual-total
-#| message: false
-#| warning: false
-
-annual_total <- crimes |> count(year)
-
-p2 <- ggplot(annual_total, aes(year, n)) +
-  geom_line(linewidth = 0.9, color = "#257de0") +
-  geom_point(size = 2.5, color = "#257de0") +
-  scale_x_continuous(breaks = scales::pretty_breaks()) +
-  scale_y_continuous(labels = scales::comma) +
-  labs(title = "Total crime by year, 2015-2025",
-       x = "Year", y = "Crime Count")
-p2
-```
-
-```{r}
-#| label: q1b-category-mix
-#| message: false
-#| warning: false
-
-category_mix <- crimes |>
-  count(covid_period, crime_category) |>
-  group_by(covid_period) |>
-  mutate(
-    n_years = case_when(
-      covid_period == "Pre-COVID"  ~ 5,
-      covid_period == "COVID"      ~ 2,
-      covid_period == "Post-COVID" ~ 4
-    ),
-    n_per_year = n / n_years
-  ) |>
-  ungroup()
-
-p5 <- ggplot(category_mix, aes(covid_period, n_per_year, fill = crime_category)) +
-  geom_col(position = "dodge") +
-  scale_y_continuous(labels = scales::comma) +
-  scale_fill_manual(values = category_colors) +
-  labs(title = "Average annual crime by category, across COVID periods",
-       x = "Period", y = "Average Crime Count per Year", fill = "Category")
-p5
+seasonal_scatter
 ```
 
 ```{r}
@@ -213,12 +190,15 @@ p5
 #| message: false
 #| warning: false
 
+# Aggregate to monthly totals
 monthly_total <- crimes |> count(month) |> arrange(month)
 
+# Convert to time series
 ts_monthly <- ts(monthly_total$n,
                   start = c(year(min(monthly_total$month)), month(min(monthly_total$month))),
                   frequency = 12)
 
+# Run STL decomposition
 stl_fit <- stl(ts_monthly, s.window = "periodic")
 plot(stl_fit, main = "STL Decomposition of Monthly Crime Counts (2015-2025)")
 ```
@@ -228,13 +208,18 @@ plot(stl_fit, main = "STL Decomposition of Monthly Crime Counts (2015-2025)")
 #| message: false
 #| warning: false
 
-pre_covid_annual_ts <- annual_total |> filter(year <= 2019)
+# Aggregate to annual totals
+annual_total <- crimes |> count(year)
 
+# Fit Holt's method on pre-COVID years
+pre_covid_annual_ts <- annual_total |> filter(year <= 2019)
 ts_annual_pre <- ts(pre_covid_annual_ts$n, start = min(pre_covid_annual_ts$year), frequency = 1)
 
+# Forecast remaining years
 n_forecast_annual <- nrow(annual_total) - nrow(pre_covid_annual_ts)
 holt_fit_annual    <- holt(ts_annual_pre, h = n_forecast_annual)
 
+# Build forecast table with 95% interval
 forecast_annual_df <- tibble(
   year     = annual_total$year[(nrow(pre_covid_annual_ts) + 1):nrow(annual_total)],
   forecast = as.numeric(holt_fit_annual$mean),
@@ -242,7 +227,8 @@ forecast_annual_df <- tibble(
   hi95     = as.numeric(holt_fit_annual$upper[, "95%"])
 )
 
-p6 <- ggplot() +
+# Plot actual vs. forecast
+holt_plot <- ggplot() +
   geom_line(data = annual_total, aes(year, n), color = "black", linewidth = 0.8) +
   geom_point(data = annual_total, aes(year, n), color = "black", size = 2) +
   geom_ribbon(data = forecast_annual_df, aes(year, ymin = lo95, ymax = hi95), fill = "steelblue", alpha = 0.2) +
@@ -254,7 +240,7 @@ p6 <- ggplot() +
   labs(title = "Actual crime vs. Holt forecast from pre-COVID trend (annual)",
        subtitle = "Dashed line = forecast if pre-2020 trend had continued; shaded band = 95% interval",
        x = "Year", y = "Annual Crime Count")
-p6
+holt_plot
 ```
 
 ```{r}
@@ -262,6 +248,7 @@ p6
 #| message: false
 #| warning: false
 
+# Calculate percent change from pre-COVID average
 pre_covid_avg <- annual_total |> filter(year <= 2019) |> pull(n) |> mean()
 
 annual_deviation_full <- annual_total |>
@@ -275,7 +262,8 @@ annual_deviation_full <- annual_total |>
     covid_period = factor(covid_period, levels = c("Pre-COVID", "COVID", "Post-COVID"))
   )
 
-p8 <- ggplot(annual_deviation_full, aes(year, avg_deviation_pct, fill = covid_period)) +
+# Plot percent change by year
+deviation_plot <- ggplot(annual_deviation_full, aes(year, avg_deviation_pct, fill = covid_period)) +
   geom_col(width = 0.6) +
   geom_hline(yintercept = 0, linetype = "dashed") +
   geom_text(aes(label = paste0(avg_deviation_pct, "%")),
@@ -285,5 +273,27 @@ p8 <- ggplot(annual_deviation_full, aes(year, avg_deviation_pct, fill = covid_pe
   labs(title = "Annual crime change relative to the pre-COVID average",
        subtitle = "Baseline = average annual crime count, 2015-2019",
        x = "Year", y = "% change from pre-COVID average", fill = "Period")
-p8
+deviation_plot
 ```
+
+### Introduction
+
+This analysis looks at Chicago crime data from 2015 to 2025 to understand how crime varies across the year and how it changed after COVID-19. The goal is to see whether crime follows a predictable seasonal pattern and whether the pandemic caused a lasting shift in overall crime levels.
+
+### Methodology
+
+The data was aggregated by year, season, and month to feed each method. STL decomposition broke the monthly series down into trend and seasonal components, a Holt forecast projected the pre-COVID trend forward for comparison, and a percent-change calculation measured each year against the 2015-2019 average.
+
+### Analysis
+
+**Seasonal scatter:** Crime counts by year and season show all four seasonal clusters dropping together starting in 2020 and climbing back by 2023, moving as a group rather than individually, with Summer consistently posting the highest counts of the four seasons each year. Looking at which crime type was most common within each season and year, Theft comes out on top in every Fall and Winter across all 11 years, and in 9 of 11 years for Spring and Summer, with Battery briefly overtaking it the other two years. That suggests Theft is really what's driving the seasonal pattern, with violent crime only nudging ahead occasionally in the warmer months.
+
+**STL:** Splitting monthly crime into trend, seasonal, and remainder components separates the pandemic's effect on overall crime levels from crime's normal yearly rhythm. The trend falls from about 265,000-270,000 before 2020 to roughly 210,000-215,000 during COVID, then recovers to around 260,000-265,000 by 2023-2024. There's also a sharp, one-time dip in the remainder right around early 2020, marking the initial lockdown shock as a distinct event on top of the overall trend.
+
+**Holt:** A forecast trained on 2015-2019 data shows what crime would likely have looked like if the pre-pandemic trend had just continued. Actual crime falls entirely below the forecast's 95% interval in 2020 and 2021, which means the drop wasn't just normal year-to-year noise. By 2022-2023, actual crime is back inside that interval, showing a real recovery, even if not a full one.
+
+**Percent-change:** Comparing each year to the 2015-2019 average gives a simple read on how far off normal each year was. COVID years sit 20-21% below that baseline, and post-COVID years are still 1-11% below it even into 2025. That gap sticking around for so long suggests this isn't a short blip but a lasting change in crime levels.
+
+### Discussion
+
+All three methods point to the same story: COVID caused a sharp drop in crime that lasted through 2021 and took until around 2022-2023 to recover, and crime still hasn't fully returned to where it was before the pandemic. The fact that STL, the Holt forecast, and the percent-change numbers all land on the same timeline makes the finding more convincing, though the Holt model's small training window means its later estimates are less precise.
